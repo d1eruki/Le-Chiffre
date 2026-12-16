@@ -1,0 +1,110 @@
+name: Lighthouse site audit
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Published commit
+        type: string
+        required: true
+      url:
+        description: Published site root
+        type: string
+        required: true
+      pages:
+        description: Published HTML pages
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  deployments: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: |
+          mkdir reports
+          npm install --no-save lighthouse@13.8.0
+      - name: Measure published pages in three Chrome profiles
+        env:
+          SITE_URL: ${{ inputs.url }}
+          PAGES: ${{ inputs.pages }}
+        run: |
+          node --input-type=module <<'JS'
+          import { appendFileSync, readFileSync } from 'node:fs';
+          import { execFileSync } from 'node:child_process';
+          const pages = JSON.parse(process.env.PAGES);
+          if (!pages.length) throw Error('No HTML pages found');
+          const summary = text => {
+            for (const file of ['reports/summary.md', process.env.GITHUB_STEP_SUMMARY])
+              appendFileSync(file, text + '\n');
+          };
+          const profiles = [
+            // width, height, DPR, CPU slowdown, RTT (ms), throughput (Kbps)
+            ['phone', 390, 844, 3, 4, 150, 1638],
+            ['tablet', 820, 1180, 2, 2, 100, 4096],
+            ['desktop', 1440, 900, 1, 1, 40, 10240],
+          ];
+          summary('Lighthouse 13.8.0 · Chrome emulation · cold cache');
+          summary('|URL|Profile|Runs|Performance (range)|Accessibility|Best practices|SEO|LCP ms|TBT ms|CLS|');
+          summary('|---|---|---|---|---|---|---|---|---|---|');
+          for (const [id, page] of pages.entries()) {
+            const url = new URL(page.replace(/(^|\/)index\.html$/, '$1'), process.env.SITE_URL).href;
+            for (const [name, width, height, dpr, cpu, rtt, kbps] of profiles) {
+              const runs = [];
+              for (let i = 1; i <= 3; i++) {
+                const path = 'reports/' + [id, name, i].join('-');
+                try {
+                  execFileSync('node_modules/.bin/lighthouse', [
+                    url, '--chrome-flags=--headless', '--quiet',
+                    '--output=json', '--output=html', '--output-path=' + path,
+                    ...(name === 'desktop' ? ['--preset=desktop'] : []),
+                    '--screenEmulation.width=' + width, '--screenEmulation.height=' + height,
+                    '--screenEmulation.deviceScaleFactor=' + dpr,
+                    '--throttling.cpuSlowdownMultiplier=' + cpu,
+                    '--throttling.rttMs=' + rtt, '--throttling.throughputKbps=' + kbps,
+                  ], {stdio: 'inherit'});
+                  const report = JSON.parse(readFileSync(path + '.report.json'));
+                  if (report.runtimeError || report.finalDisplayedUrl !== url || report.finalUrl !== url)
+                    throw Error('Navigation failed or redirected: ' + url);
+                  const scores = ['performance','accessibility','best-practices','seo'].map(k => report.categories[k].score);
+                  const metrics = ['largest-contentful-paint','total-blocking-time','cumulative-layout-shift'].map(k => report.audits[k].numericValue);
+                  if (![...scores,...metrics].every(Number.isFinite)) throw Error('Missing metrics');
+                  runs.push([...scores.map(s => Math.round(s * 100)), ...metrics]);
+                } catch (error) {
+                  console.error(error.message);
+                  process.exitCode = 1;
+                }
+              }
+              const values = runs.length === 3 ? runs[0].map((_, i) => {
+                const [min, med, max] = runs.map(row => row[i]).sort((a,b) => a-b);
+                return i === 0 ? med + ' (' + min + '–' + max + ')' : med.toFixed(i === 6 ? 3 : 0);
+              }) : Array(7).fill('—');
+              summary('|' + [url, name, runs.length, ...values].join('|') + '|');
+            }
+          }
+          JS
+      - name: Verify the deployed revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: github-pages
+          REVISION: ${{ inputs.revision || github.sha }}
+        run: |
+          endpoint="repos/$GITHUB_REPOSITORY/deployments"
+          latest=$(gh api "$endpoint?environment=$TARGET&per_page=1" --jq '.[0]')
+          id=$(jq -r .id <<< "$latest")
+          state=$(gh api "$endpoint/$id/statuses" --jq '.[0].state')
+          if [[ "$(jq -r .sha <<< "$latest")" != "$REVISION" || "$state" != success ]]; then
+            echo "::error::Cannot confirm that the published revision matches the audit."
+            exit 1
+          fi
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: lighthouse-reports
+          path: reports

@@ -4,16 +4,72 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      deploy:
+        description: Publish after a full check on the deployment branch
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: pages
+  group: ${{ github.event_name == 'workflow_dispatch' && !inputs.deploy && github.run_id || 'pages' }}
   cancel-in-progress: false
 
 jobs:
+  plan:
+    name: Select checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      deployments: read
+    outputs:
+      build: ${{ steps.select.outputs.build }}
+      deploy: ${{ steps.select.outputs.deploy }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          filter: blob:none
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Identify the published revision or PR base
+        id: base
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: github-pages
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          base="$PR_BASE"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            endpoint="repos/$GITHUB_REPOSITORY/deployments"
+            latest=$(gh api "$endpoint?environment=$TARGET&per_page=1" --jq '.[0] // empty' || true)
+            id=$(jq -r '.id // empty' <<< "$latest")
+            if [[ -n "$id" ]]; then
+              status=$(gh api "$endpoint/$id/statuses" --jq '.[0].state' || true)
+              if [[ "$status" == success ]]; then base=$(jq -r '.sha' <<< "$latest"); fi
+            fi
+          fi
+          if [[ "$base" =~ ^[0-9a-f]{40}$ ]] && git fetch --no-tags --depth=1 --filter=blob:none origin "$base"; then
+            echo "sha=$base" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Verify selection rules and choose checks
+        id: select
+        env:
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+          ALLOW_DEPLOY: ${{ inputs.deploy }}
+        run: |
+          node --test scripts/select-checks.test.mjs
+          node scripts/select-checks.mjs
+
   build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    outputs:
+      pages: ${{ steps.routes.outputs.pages }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -24,29 +80,73 @@ jobs:
       - name: Подготовить Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: "24"
           package-manager-cache: false
       - name: Собрать зашифрованный квест
         run: node scripts/build-site.mjs
       - name: Проверить сборку и прохождение
         run: node --test scripts/build-site.test.mjs
+      - name: List published pages
+        id: routes
+        if: needs.plan.outputs.deploy == 'true'
+        run: |
+          node --input-type=module <<'NODE' >> "$GITHUB_OUTPUT"
+          import { globSync } from 'node:fs';
+          const pages = globSync('**/*.html', {cwd:'dist'}).filter(path=>!/(^|\/)(404|500)\.html$/.test(path));
+          if (!pages.length) throw Error("No pages to audit");
+          console.log("pages="+JSON.stringify(pages.sort()));
+          NODE
       - name: Подготовить Pages
+        if: needs.plan.outputs.deploy == 'true'
         uses: actions/configure-pages@v5
       - name: Загрузить только опубликованные файлы
+        if: needs.plan.outputs.deploy == 'true'
         uses: actions/upload-pages-artifact@v4
         with:
           path: dist
 
   deploy:
-    needs: build
+    needs: [plan, build]
+    if: needs.plan.outputs.deploy == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       pages: write
       id-token: write
+    outputs:
+      pages: ${{ needs.build.outputs.pages }}
+      url: ${{ steps.deployment.outputs.page_url }}
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      - name: Confirm the branch still points to this revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          current=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)
+          if [[ "$current" != "$GITHUB_SHA" ]]; then
+            echo "::error::A newer revision is available. Stopping this deployment."
+            exit 1
+          fi
       - name: Опубликовать сайт
         id: deployment
         uses: actions/deploy-pages@v4
+
+  lighthouse:
+    name: Start independent Lighthouse audit
+    needs: deploy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Schedule audit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SITE_URL: ${{ needs.deploy.outputs.url }}
+          PAGES: ${{ needs.deploy.outputs.pages }}
+        run: |
+          gh workflow run lighthouse.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \
+            -f revision="$GITHUB_SHA" -f url="$SITE_URL" -f pages="$PAGES"
